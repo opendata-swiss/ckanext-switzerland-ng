@@ -7,11 +7,11 @@ from pathlib import Path
 
 import ckan.plugins.toolkit as tk
 import ckan.tests.factories as factories
-import ckanext.dcatapchharvest as dcatapchharvest
 import pytest
 from ckan.lib.helpers import url_for
 from ckan.logic import NotAuthorized, NotFound, ValidationError
 
+import ckanext.dcatapchharvest as dcatapchharvest
 from ckanext.switzerland.logic import _create_or_update_dataset
 from ckanext.switzerland.tests.conftest import dataset_dict, get_context
 
@@ -788,9 +788,7 @@ class TestPrivateDatasetApiVisibility(object):
         self, app, org
     ):
         dataset = _private_dataset(org)
-        url = url_for(
-            "api.action", logic_function="ogdch_dataset_by_identifier", ver=3
-        )
+        url = url_for("api.action", logic_function="ogdch_dataset_by_identifier", ver=3)
         app.get(
             url,
             params={
@@ -805,9 +803,7 @@ class TestPrivateDatasetApiVisibility(object):
     ):
         dataset = _private_dataset(org)
         editor = self._org_editor(org)
-        url = url_for(
-            "api.action", logic_function="ogdch_dataset_by_identifier", ver=3
-        )
+        url = url_for("api.action", logic_function="ogdch_dataset_by_identifier", ver=3)
         response = app.get(
             url,
             params={
@@ -821,13 +817,9 @@ class TestPrivateDatasetApiVisibility(object):
         assert response.json["result"]["id"] == dataset["id"]
         assert response.json["result"]["private"] is True
 
-    def test_anonymous_ogdch_dataset_terms_of_use_hides_private_dataset(
-        self, app, org
-    ):
+    def test_anonymous_ogdch_dataset_terms_of_use_hides_private_dataset(self, app, org):
         dataset = _private_dataset(org)
-        url = url_for(
-            "api.action", logic_function="ogdch_dataset_terms_of_use", ver=3
-        )
+        url = url_for("api.action", logic_function="ogdch_dataset_terms_of_use", ver=3)
         app.get(url, params={"id": dataset["id"]}, status=403)
 
     def test_anonymous_ogdch_showcase_search_hides_private_packages(
