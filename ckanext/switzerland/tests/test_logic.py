@@ -4,7 +4,7 @@ import ckan.plugins.toolkit as tk
 import ckan.tests.factories as factories
 import pytest
 from ckan.lib.helpers import url_for
-from ckan.logic import NotFound
+from ckan.logic import NotAuthorized, NotFound, ValidationError
 
 from ckanext.switzerland.logic import _create_or_update_dataset
 from ckanext.switzerland.tests.conftest import get_context
@@ -271,6 +271,139 @@ def test_xml_import_creates_as_the_caller(monkeypatch):
 
     assert captured["user"] == "editor-user"
     assert not captured["ignore_auth"]
+
+
+def _patch_xml_import(monkeypatch, actions):
+    class FakeHarvester:
+        def _gen_new_name(self, title):
+            return "generated-name"
+
+    class FakePlugin:
+        def update_package_schema(self):
+            return {}
+
+        def create_package_schema(self):
+            return {}
+
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.SwissDCATRDFHarvester", FakeHarvester
+    )
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.lib_plugins.lookup_package_plugin",
+        lambda package_type: FakePlugin(),
+    )
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.tk.get_action",
+        lambda name: actions[name],
+    )
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.tk.get_validator", lambda name: (lambda value: value)
+    )
+
+
+def test_xml_import_update_failure_does_not_create(monkeypatch):
+    """A NotFound from package_update is not a missing dataset.
+
+    Theme groups that do not exist raise NotFound from package auth. That
+    used to fall through into package_create.
+    """
+    created = {}
+    messages = []
+
+    def by_identifier(context, data_dict):
+        return {
+            "name": "population-2026",
+            "id": "pkg-id",
+            "private": True,
+            "resources": [],
+        }
+
+    def package_update(context, data_dict):
+        raise NotFound("Group was not found")
+
+    def package_create(context, data_dict):
+        created["called"] = True
+        return data_dict
+
+    _patch_xml_import(
+        monkeypatch,
+        {
+            "ogdch_dataset_by_identifier": by_identifier,
+            "package_update": package_update,
+            "package_create": package_create,
+        },
+    )
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.h.flash_error", lambda msg: messages.append(msg)
+    )
+
+    _create_or_update_dataset(
+        {"title": "changed", "identifier": "population-2026", "resources": []},
+        {"user": "editor-user"},
+    )
+
+    assert "called" not in created
+    assert messages == ["Error importing dataset population-2026: Group was not found"]
+
+
+def test_xml_import_create_not_authorized_is_flashed(monkeypatch):
+    messages = []
+
+    def by_identifier(context, data_dict):
+        raise NotFound
+
+    def package_create(context, data_dict):
+        raise NotAuthorized("User editor-user not authorized to edit these groups")
+
+    _patch_xml_import(
+        monkeypatch,
+        {
+            "ogdch_dataset_by_identifier": by_identifier,
+            "package_create": package_create,
+        },
+    )
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.h.flash_error", lambda msg: messages.append(msg)
+    )
+
+    _create_or_update_dataset(
+        {"title": "new", "identifier": "new-id", "resources": []},
+        {"user": "editor-user"},
+    )
+
+    assert messages == [
+        "Not authorized to create or update a dataset from this import."
+    ]
+
+
+def test_xml_import_create_validation_error_is_flashed(monkeypatch):
+    messages = []
+
+    def by_identifier(context, data_dict):
+        raise NotFound
+
+    def package_create(context, data_dict):
+        raise ValidationError({"name": ["That URL is already in use."]})
+
+    _patch_xml_import(
+        monkeypatch,
+        {
+            "ogdch_dataset_by_identifier": by_identifier,
+            "package_create": package_create,
+        },
+    )
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.h.flash_error", lambda msg: messages.append(msg)
+    )
+
+    _create_or_update_dataset(
+        {"title": "new", "identifier": "new-id", "resources": []},
+        {"user": "editor-user"},
+    )
+
+    assert len(messages) == 1
+    assert messages[0].startswith("Error importing dataset generated-name:")
+    assert "That URL is already in use." in messages[0]
 
 
 @pytest.mark.ckan_config("ckan.plugins", "ogdch")

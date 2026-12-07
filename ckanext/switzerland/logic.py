@@ -444,6 +444,25 @@ def ogdch_harvest_monitor(context, data_dict):
     return result
 
 
+def _report_import_error(dataset, error):
+    """Flash an import failure and let the caller continue with the next dataset.
+
+    NotAuthorized stays generic so a match in another organization does not
+    reveal that dataset. Other failures, including a missing theme group,
+    keep the underlying message.
+    """
+    if isinstance(error, NotAuthorized):
+        h.flash_error("Not authorized to create or update a dataset from this import.")
+        return
+    if isinstance(error, ValidationError):
+        h.flash_error(
+            f"Error importing dataset {dataset.get('name', '')}: "
+            f"{error.error_summary!r}"
+        )
+        return
+    h.flash_error(f"Error importing dataset {dataset.get('name', '')}: {error}")
+
+
 def _create_or_update_dataset(dataset, context):
     # Keep the caller's identity for package_create / package_update.
     # Writing as the site user made every import a sysadmin edit and hid it
@@ -465,27 +484,42 @@ def _create_or_update_dataset(dataset, context):
         # user so private datasets can be found. A fresh context keeps that
         # lookup from also replacing the caller's auth_user_obj, which would
         # make package_update run as the site sysadmin.
+        # Only NotFound from this lookup means the dataset should be created.
+        # package_update can also raise NotFound, for example when a theme
+        # does not match a group, and that must not start a second dataset.
         existing_dataset = tk.get_action("ogdch_dataset_by_identifier")({}, data_dict)
-        context["schema"] = package_plugin.update_package_schema()
+    except NotFound:
+        existing_dataset = None
+    except Exception as error:
+        _report_import_error(dataset, error)
+        return
 
-        # Don't change the dataset name even if the title has changed
-        dataset["name"] = existing_dataset["name"]
-        dataset["id"] = existing_dataset["id"]
-        # Don't make a dataset public if it wasn't already
-        is_private = existing_dataset["private"]
-        dataset["private"] = is_private
+    if existing_dataset:
+        try:
+            context["schema"] = package_plugin.update_package_schema()
 
-        map_existing_resources_to_new_dataset(dataset, existing_dataset)
+            # Don't change the dataset name even if the title has changed
+            dataset["name"] = existing_dataset["name"]
+            dataset["id"] = existing_dataset["id"]
+            # Don't make a dataset public if it wasn't already
+            is_private = existing_dataset["private"]
+            dataset["private"] = is_private
 
-        tk.get_action("package_update")(context, dataset)
+            map_existing_resources_to_new_dataset(dataset, existing_dataset)
+
+            tk.get_action("package_update")(context, dataset)
+        except Exception as error:
+            _report_import_error(dataset, error)
+            return
 
         success_message = f"Updated dataset {dataset['name']}."
         if is_private:
             success_message += " The dataset visibility is private."
 
         h.flash_success(success_message)
+        return
 
-    except NotFound:
+    try:
         package_schema = package_plugin.create_package_schema()
         context["schema"] = package_schema
 
@@ -496,25 +530,14 @@ def _create_or_update_dataset(dataset, context):
         # Create datasets as private initially
         dataset["private"] = True
 
-        try:
-            tk.get_action("package_create")(context, dataset)
-        except ValidationError as e:
-            h.flash_error(
-                f"Error importing dataset {dataset.get('name', '')}: "
-                f"{e.error_summary!r}"
-            )
+        tk.get_action("package_create")(context, dataset)
+    except Exception as error:
+        _report_import_error(dataset, error)
+        return
 
-            return
-
-        h.flash_success(
-            f"Created dataset {dataset['name']}. The dataset visibility is private."
-        )
-
-    except NotAuthorized:
-        h.flash_error("Not authorized to create or update a dataset from this import.")
-
-    except Exception as e:
-        h.flash_error(f"Error importing dataset {dataset.get('name', '')}: {e}")
+    h.flash_success(
+        f"Created dataset {dataset['name']}. The dataset visibility is private."
+    )
 
 
 def ogdch_add_users_to_groups(context, data_dict=None):
