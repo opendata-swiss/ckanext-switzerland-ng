@@ -24,6 +24,7 @@ from ckanext.activity.model import Activity
 from ckanext.hierarchy.plugin import HierarchyDisplay
 from ckanext.showcase.plugin import ShowcasePlugin
 from ckanext.subscribe.plugin import SubscribePlugin
+from ckanext.switzerland import auth as ogdch_auth
 from ckanext.switzerland import logic as ogdch_logic
 from ckanext.switzerland.blueprints.organization import org
 from ckanext.switzerland.blueprints.perma import perma
@@ -50,6 +51,7 @@ class OgdchPlugin(plugins.SingletonPlugin, DefaultTranslation):
     plugins.implements(plugins.IValidators)
     plugins.implements(plugins.IFacets)
     plugins.implements(plugins.IActions)
+    plugins.implements(plugins.IAuthFunctions)
     plugins.implements(plugins.ITemplateHelpers)
     plugins.implements(plugins.IBlueprint)
     plugins.implements(plugins.ITranslation)
@@ -160,6 +162,16 @@ class OgdchPlugin(plugins.SingletonPlugin, DefaultTranslation):
             "ogdch_subscribe_unsubscribe": ogdch_logic.ogdch_subscribe_unsubscribe,
             "ogdch_subscribe_unsubscribe_all": ogdch_logic.ogdch_subscribe_unsubscribe_all,
             "ogdch_force_reset_passwords": ogdch_logic.ogdch_force_reset_passwords,
+        }
+
+    # IAuthFunctions
+
+    def get_auth_functions(self):
+        return {
+            "ogdch_package_show": ogdch_auth.ogdch_package_show,
+            "ogdch_showcase_search": ogdch_auth.ogdch_showcase_search,
+            "ogdch_dataset_by_identifier": ogdch_auth.ogdch_dataset_by_identifier,
+            "ogdch_dataset_by_permalink": ogdch_auth.ogdch_dataset_by_permalink,
         }
 
     # ITemplateHelpers

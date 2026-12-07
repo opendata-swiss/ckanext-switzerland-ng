@@ -97,9 +97,12 @@ def ogdch_counts(context, data_dict):
 def ogdch_package_show(context, data_dict):
     """Custom package_show logic that returns a dataset together
     with related datasets, showcases, terms of use and SWITCH Connectome url.
+
+    Uses the caller's identity. Private drafts are not readable anonymously.
     """
-    user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
-    context.update({"user": user["name"], "for_view": True})
+    check_access("ogdch_package_show", context, data_dict)
+    context = dict(context or {})
+    context["for_view"] = True
     id = get_or_bust(data_dict, "id")
 
     result = tk.get_action("package_show")(context, {"id": id})
@@ -204,10 +207,9 @@ def ogdch_dataset_terms_of_use(context, data_dict):
     Important : The property dct:license is now required
     for the terms of use instead of dct:rights
     """
-    user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
-    req_context = {"user": user["name"]}
     pkg_id = get_or_bust(data_dict, "id")
-    pkg = tk.get_action("package_show")(req_context, {"id": pkg_id})
+    # Same visibility as package_show: no site-user escalation.
+    pkg = tk.get_action("package_show")(context, {"id": pkg_id})
 
     return {
         "dataset_license": get_dataset_terms_of_use(pkg),
@@ -216,15 +218,31 @@ def ogdch_dataset_terms_of_use(context, data_dict):
 
 @side_effect_free
 def ogdch_dataset_by_identifier(context, data_dict):
-    user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
-    context.update({"user": user["name"]})
+    """Return the first package that matches ``identifier``.
+
+    Uses the caller's identity. ``include_private`` / ``include_drafts`` are
+    honoured only to the extent ``package_search`` allows for that user, so
+    anonymous callers cannot list unpublished drafts.
+    """
+    check_access("ogdch_dataset_by_identifier", context, data_dict)
+    data_dict = dict(data_dict or {})
     identifier = data_dict.pop("identifier", None)
 
     if not identifier:
         raise ValidationError({"identifier": ["Missing value"]})
 
-    data_dict["fq"] = f'identifier:"{identifier}"'
-    result = tk.get_action("package_search")(context, data_dict)
+    # Only pass search flags the caller is allowed to use. Do not forward an
+    # arbitrary fq that could combine with the identifier filter.
+    search_dict = {
+        "fq": f'identifier:"{identifier}"',
+        "rows": 1,
+    }
+    if "include_private" in data_dict:
+        search_dict["include_private"] = data_dict["include_private"]
+    if "include_drafts" in data_dict:
+        search_dict["include_drafts"] = data_dict["include_drafts"]
+
+    result = tk.get_action("package_search")(context, search_dict)
 
     try:
         return result["results"][0]
@@ -233,6 +251,8 @@ def ogdch_dataset_by_identifier(context, data_dict):
 
 
 def ogdch_dataset_by_permalink(context, data_dict):
+    check_access("ogdch_dataset_by_permalink", context, data_dict)
+    data_dict = dict(data_dict or {})
     permalink = data_dict.pop("permalink", None)
     parts = permalink.split("/perma/")
     if len(parts) == 2:
@@ -354,14 +374,21 @@ def ogdch_showcase_search(context, data_dict):
     Custom package_search logic restricted to showcases, with 'for_view'=True
     so that the ckanext-showcase before_view method is called. This includes
     the number of datasets in each showcase in the output.
-    """
-    user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
-    context.update({"user": user["name"], "for_view": True})
 
-    if data_dict.get("fq"):
-        data_dict["fq"] += " dataset_type:showcase"
+    Uses the caller's identity. Private showcases are not listed anonymously.
+    The showcase type filter is AND-ed so a caller's fq cannot OR-widen the
+    search to every dataset.
+    """
+    check_access("ogdch_showcase_search", context, data_dict)
+    context = dict(context or {})
+    context["for_view"] = True
+    data_dict = dict(data_dict or {})
+
+    fq = data_dict.get("fq") or ""
+    if fq:
+        data_dict["fq"] = f"({fq}) AND dataset_type:showcase"
     else:
-        data_dict.update({"fq": "dataset_type:showcase"})
+        data_dict["fq"] = "dataset_type:showcase"
 
     result = tk.get_action("package_search")(context, data_dict)
     if result:
@@ -480,14 +507,14 @@ def _create_or_update_dataset(dataset, context):
     }
 
     try:
-        # ogdch_dataset_by_identifier replaces context["user"] with the site
-        # user so private datasets can be found. A fresh context keeps that
-        # lookup from also replacing the caller's auth_user_obj, which would
-        # make package_update run as the site sysadmin.
-        # Only NotFound from this lookup means the dataset should be created.
+        # Search as the caller with include_private so editors still match
+        # their own unpublished drafts. The public action no longer escalates
+        # to the site user. Only NotFound from this lookup means create.
         # package_update can also raise NotFound, for example when a theme
         # does not match a group, and that must not start a second dataset.
-        existing_dataset = tk.get_action("ogdch_dataset_by_identifier")({}, data_dict)
+        existing_dataset = tk.get_action("ogdch_dataset_by_identifier")(
+            dict(context), data_dict
+        )
     except NotFound:
         existing_dataset = None
     except Exception as error:

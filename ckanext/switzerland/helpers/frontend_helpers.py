@@ -299,9 +299,10 @@ def get_political_level(political_level):
 def get_dataset_by_identifier(identifier):
     try:
         return tk.get_action("ogdch_dataset_by_identifier")(
-            {"for_view": True}, {"identifier": identifier}
+            {"user": tk.g.user or "", "for_view": True},
+            {"identifier": identifier},
         )
-    except tk.ObjectNotFound:
+    except (tk.ObjectNotFound, tk.NotAuthorized):
         return None
 
 

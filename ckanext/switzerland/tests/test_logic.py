@@ -178,8 +178,8 @@ def _member_ids(group_id):
 def test_xml_import_updates_as_the_caller(monkeypatch):
     """package_update must see the caller, not the site user.
 
-    The identifier lookup runs as the site user and used to be given the
-    same context dict that package_update then wrote with.
+    The identifier lookup runs with a copy of the caller context so a search
+    that mutates context cannot change who package_update writes as.
     """
     captured = {}
 
@@ -707,3 +707,116 @@ class TestEditorXmlImport(object):
             {"ignore_auth": True}, {"include_private": True, "rows": 0}
         )["count"]
         assert after_count == before_count
+
+
+def _private_dataset(org):
+    data = deepcopy(dataset_dict)
+    data.update(
+        {
+            "owner_org": org["name"],
+            "name": "draft-unpublished-x",
+            "identifier": "draft-unpublished-x@test-org",
+            "title": {
+                "de": "DRAFT not yet published dataset",
+                "fr": "DRAFT",
+                "en": "DRAFT not yet published dataset",
+                "it": "DRAFT",
+            },
+            "description": {
+                "de": "VERIFY-PRIVATE-MARKER-5b1e",
+                "fr": "VERIFY-PRIVATE-MARKER-5b1e",
+                "en": "VERIFY-PRIVATE-MARKER-5b1e",
+                "it": "VERIFY-PRIVATE-MARKER-5b1e",
+            },
+            "private": True,
+        }
+    )
+    return tk.get_action("package_create")(get_context(), data)
+
+
+@pytest.mark.ckan_config(
+    "ckan.plugins",
+    "ogdch ogdch_pkg ogdch_org ogdch_showcase ogdch_subscribe scheming_datasets "
+    "fluent dcat activity",
+)
+@pytest.mark.usefixtures("with_plugins", "clean_db", "clean_index")
+class TestPrivateDatasetApiVisibility(object):
+    def test_anonymous_ogdch_package_show_hides_private_dataset(self, app, org):
+        dataset = _private_dataset(org)
+        url = url_for("api.action", logic_function="ogdch_package_show", ver=3)
+        app.get(url, params={"id": dataset["id"]}, status=403)
+        app.get(
+            url_for("api.action", logic_function="package_show", ver=3),
+            params={"id": dataset["id"]},
+            status=403,
+        )
+
+    def test_org_editor_ogdch_package_show_can_read_private_dataset(self, app, org):
+        dataset = _private_dataset(org)
+        editor = factories.UserWithToken()
+        tk.get_action("organization_member_create")(
+            {"ignore_auth": True},
+            {"id": org["id"], "username": editor["name"], "role": "editor"},
+        )
+        url = url_for("api.action", logic_function="ogdch_package_show", ver=3)
+        response = app.get(
+            url,
+            params={"id": dataset["id"]},
+            headers={"Authorization": editor["token"]},
+            status=200,
+        )
+        assert response.json["success"] is True
+        assert response.json["result"]["private"] is True
+        assert "VERIFY-PRIVATE-MARKER-5b1e" in str(
+            response.json["result"]["description"]
+        )
+
+    def test_anonymous_ogdch_dataset_by_identifier_hides_private_dataset(
+        self, app, org
+    ):
+        dataset = _private_dataset(org)
+        url = url_for(
+            "api.action", logic_function="ogdch_dataset_by_identifier", ver=3
+        )
+        app.get(
+            url,
+            params={
+                "identifier": dataset["identifier"],
+                "include_private": True,
+            },
+            status=404,
+        )
+
+    def test_anonymous_ogdch_showcase_search_hides_private_packages(
+        self, app, org, groups, showcases
+    ):
+        _private_dataset(org)
+        url = url_for("api.action", logic_function="ogdch_showcase_search", ver=3)
+
+        # A caller's fq used to be appended so "dataset_type:dataset OR"
+        # widened the search to every package. The type filter is now AND-ed.
+        widened = app.get(
+            url,
+            params={
+                "include_private": True,
+                "fq": "dataset_type:dataset OR *:*",
+                "rows": 1000,
+            },
+            status=200,
+        )
+        results = widened.json["result"]["results"]
+        names = {item["name"] for item in results}
+        assert "draft-unpublished-x" not in names
+        assert "private-showcase" not in names
+        assert all(item.get("type") == "showcase" for item in results)
+
+        private_showcases = app.get(
+            url,
+            params={"include_private": True, "rows": 1000},
+            status=200,
+        )
+        showcase_names = {
+            item["name"] for item in private_showcases.json["result"]["results"]
+        }
+        assert "private-showcase" not in showcase_names
+        assert "animal-diseases" in showcase_names
