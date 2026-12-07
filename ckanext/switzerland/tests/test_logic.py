@@ -741,6 +741,14 @@ def _private_dataset(org):
 )
 @pytest.mark.usefixtures("with_plugins", "clean_db", "clean_index")
 class TestPrivateDatasetApiVisibility(object):
+    def _org_editor(self, org):
+        editor = factories.UserWithToken()
+        tk.get_action("organization_member_create")(
+            {"ignore_auth": True},
+            {"id": org["id"], "username": editor["name"], "role": "editor"},
+        )
+        return editor
+
     def test_anonymous_ogdch_package_show_hides_private_dataset(self, app, org):
         dataset = _private_dataset(org)
         url = url_for("api.action", logic_function="ogdch_package_show", ver=3)
@@ -751,13 +759,18 @@ class TestPrivateDatasetApiVisibility(object):
             status=403,
         )
 
+    def test_anonymous_ogdch_package_show_still_returns_public_dataset(
+        self, app, org, dataset
+    ):
+        url = url_for("api.action", logic_function="ogdch_package_show", ver=3)
+        response = app.get(url, params={"id": dataset["id"]}, status=200)
+        assert response.json["success"] is True
+        assert response.json["result"]["name"] == dataset["name"]
+        assert response.json["result"]["private"] is False
+
     def test_org_editor_ogdch_package_show_can_read_private_dataset(self, app, org):
         dataset = _private_dataset(org)
-        editor = factories.UserWithToken()
-        tk.get_action("organization_member_create")(
-            {"ignore_auth": True},
-            {"id": org["id"], "username": editor["name"], "role": "editor"},
-        )
+        editor = self._org_editor(org)
         url = url_for("api.action", logic_function="ogdch_package_show", ver=3)
         response = app.get(
             url,
@@ -786,6 +799,36 @@ class TestPrivateDatasetApiVisibility(object):
             },
             status=404,
         )
+
+    def test_org_editor_ogdch_dataset_by_identifier_finds_private_dataset(
+        self, app, org
+    ):
+        dataset = _private_dataset(org)
+        editor = self._org_editor(org)
+        url = url_for(
+            "api.action", logic_function="ogdch_dataset_by_identifier", ver=3
+        )
+        response = app.get(
+            url,
+            params={
+                "identifier": dataset["identifier"],
+                "include_private": True,
+            },
+            headers={"Authorization": editor["token"]},
+            status=200,
+        )
+        assert response.json["success"] is True
+        assert response.json["result"]["id"] == dataset["id"]
+        assert response.json["result"]["private"] is True
+
+    def test_anonymous_ogdch_dataset_terms_of_use_hides_private_dataset(
+        self, app, org
+    ):
+        dataset = _private_dataset(org)
+        url = url_for(
+            "api.action", logic_function="ogdch_dataset_terms_of_use", ver=3
+        )
+        app.get(url, params={"id": dataset["id"]}, status=403)
 
     def test_anonymous_ogdch_showcase_search_hides_private_packages(
         self, app, org, groups, showcases

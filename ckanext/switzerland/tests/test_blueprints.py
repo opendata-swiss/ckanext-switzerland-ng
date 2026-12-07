@@ -1,9 +1,12 @@
 import io
 import re
+from copy import deepcopy
 
 import ckan.plugins.toolkit as tk
 import pytest
 from ckan.lib.helpers import url_for
+
+from ckanext.switzerland.tests.conftest import dataset_dict, get_context
 
 
 @pytest.mark.ckan_config(
@@ -28,6 +31,20 @@ class TestBlueprints(object):
         assert url == "/perma/non-existent-id@unknown"
 
         # expect a 404 response
+        app.get(url, status=404)
+
+    def test_private_dataset_redirect_not_found(self, app, org):
+        data = deepcopy(dataset_dict)
+        data.update(
+            {
+                "owner_org": org["name"],
+                "name": "draft-unpublished-perma",
+                "identifier": "draft-unpublished-perma@test-org",
+                "private": True,
+            }
+        )
+        dataset = tk.get_action("package_create")(get_context(), data)
+        url = url_for("perma.read", id=dataset["identifier"])
         app.get(url, status=404)
 
     def test_org_list_links(self, app, org):
