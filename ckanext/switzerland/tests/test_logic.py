@@ -4,7 +4,9 @@ import ckan.plugins.toolkit as tk
 import ckan.tests.factories as factories
 import pytest
 from ckan.lib.helpers import url_for
+from ckan.logic import NotFound
 
+from ckanext.switzerland.logic import _create_or_update_dataset
 from ckanext.switzerland.tests.conftest import get_context
 
 log = logging.getLogger(__name__)
@@ -157,3 +159,227 @@ class TestForceResetPasswords(object):
         )
 
         assert len(mail_server.get_smtp_messages()) == 0
+
+
+def _member_ids(group_id):
+    members = tk.get_action("member_list")(
+        {"ignore_auth": True},
+        {"id": group_id, "object_type": "user"},
+    )
+    return [member[0] for member in members]
+
+
+def test_xml_import_updates_as_the_caller(monkeypatch):
+    """package_update must see the caller, not the site user.
+
+    The identifier lookup runs as the site user and used to be given the
+    same context dict that package_update then wrote with.
+    """
+    captured = {}
+
+    class FakeHarvester:
+        def _gen_new_name(self, title):
+            return "generated-name"
+
+    class FakePlugin:
+        def update_package_schema(self):
+            return {}
+
+    def by_identifier(context, data_dict):
+        context["user"] = "default"
+        context["auth_user_obj"] = "site-user"
+        return {
+            "name": "population-2026",
+            "id": "pkg-id",
+            "private": True,
+            "resources": [],
+        }
+
+    def package_update(context, data_dict):
+        captured["user"] = context.get("user")
+        captured["ignore_auth"] = context.get("ignore_auth")
+        return data_dict
+
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.SwissDCATRDFHarvester", FakeHarvester
+    )
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.lib_plugins.lookup_package_plugin",
+        lambda package_type: FakePlugin(),
+    )
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.tk.get_action",
+        lambda name: {
+            "ogdch_dataset_by_identifier": by_identifier,
+            "package_update": package_update,
+        }[name],
+    )
+    monkeypatch.setattr("ckanext.switzerland.logic.h.flash_success", lambda msg: None)
+
+    _create_or_update_dataset(
+        {"title": "changed", "identifier": "population-2026", "resources": []},
+        {"user": "editor-user"},
+    )
+
+    assert captured["user"] == "editor-user"
+    assert not captured["ignore_auth"]
+
+
+def test_xml_import_creates_as_the_caller(monkeypatch):
+    captured = {}
+
+    class FakeHarvester:
+        def _gen_new_name(self, title):
+            return "generated-name"
+
+    class FakePlugin:
+        def create_package_schema(self):
+            return {}
+
+    def by_identifier(context, data_dict):
+        context["user"] = "default"
+        raise NotFound
+
+    def package_create(context, data_dict):
+        captured["user"] = context.get("user")
+        captured["ignore_auth"] = context.get("ignore_auth")
+        return data_dict
+
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.SwissDCATRDFHarvester", FakeHarvester
+    )
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.lib_plugins.lookup_package_plugin",
+        lambda package_type: FakePlugin(),
+    )
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.tk.get_action",
+        lambda name: {
+            "ogdch_dataset_by_identifier": by_identifier,
+            "package_create": package_create,
+        }[name],
+    )
+    monkeypatch.setattr(
+        "ckanext.switzerland.logic.tk.get_validator", lambda name: (lambda value: value)
+    )
+    monkeypatch.setattr("ckanext.switzerland.logic.h.flash_success", lambda msg: None)
+
+    _create_or_update_dataset(
+        {"title": "new", "identifier": "new-id", "resources": []},
+        {"user": "editor-user"},
+    )
+
+    assert captured["user"] == "editor-user"
+    assert not captured["ignore_auth"]
+
+
+@pytest.mark.ckan_config("ckan.plugins", "ogdch")
+@pytest.mark.usefixtures("with_plugins", "clean_db")
+class TestXmlUploadAuth(object):
+    def test_anonymous_action_is_denied(self, org_factory_org):
+        with pytest.raises(tk.NotAuthorized):
+            tk.get_action("ogdch_xml_upload")(
+                {"user": ""},
+                {"organization": org_factory_org["id"], "data": {}},
+            )
+
+    def test_empty_context_is_denied(self, org_factory_org):
+        with pytest.raises(tk.NotAuthorized):
+            tk.get_action("ogdch_xml_upload")(
+                {},
+                {"organization": org_factory_org["id"], "data": {}},
+            )
+
+    def test_non_member_is_denied(self, org_factory_org):
+        stranger = factories.User()
+        with pytest.raises(tk.NotAuthorized):
+            tk.get_action("ogdch_xml_upload")(
+                {"user": stranger["name"]},
+                {"organization": org_factory_org["id"], "data": {}},
+            )
+
+    def test_editor_is_not_denied(self, org_factory_org):
+        editor = factories.User()
+        tk.get_action("organization_member_create")(
+            {"ignore_auth": True},
+            {
+                "id": org_factory_org["id"],
+                "username": editor["name"],
+                "role": "editor",
+            },
+        )
+        try:
+            tk.get_action("ogdch_xml_upload")(
+                {"user": editor["name"]},
+                {"organization": org_factory_org["id"], "data": {}},
+            )
+        except tk.NotAuthorized:
+            pytest.fail("organization editor was denied xml import")
+        except Exception:
+            # No file was uploaded, so the import stops after the auth check.
+            pass
+
+
+@pytest.fixture
+def org_factory_org():
+    return factories.Organization()
+
+
+@pytest.mark.ckan_config("ckan.plugins", "ogdch")
+@pytest.mark.usefixtures("with_plugins", "clean_db")
+class TestAddUsersToGroupsAuth(object):
+    def test_anonymous_post_is_denied(self, app):
+        user = factories.User()
+        group = factories.Group()
+        url = url_for("api.action", logic_function="ogdch_add_users_to_groups", ver=3)
+        app.post(
+            url,
+            json={"user_id": user["id"], "group_id": group["id"]},
+            status=403,
+        )
+        assert user["id"] not in _member_ids(group["id"])
+
+    def test_anonymous_get_is_rejected(self, app):
+        user = factories.User()
+        group = factories.Group()
+        url = url_for(
+            "api.action",
+            logic_function="ogdch_add_users_to_groups",
+            ver=3,
+            user_id=user["id"],
+            group_id=group["id"],
+        )
+        app.get(url, status=400)
+        assert user["id"] not in _member_ids(group["id"])
+
+    def test_regular_user_is_denied(self, app):
+        user = factories.User()
+        group = factories.Group()
+        stranger = factories.UserWithToken()
+        url = url_for("api.action", logic_function="ogdch_add_users_to_groups", ver=3)
+        app.post(
+            url,
+            json={"user_id": user["id"], "group_id": group["id"]},
+            headers={"Authorization": stranger["token"]},
+            status=403,
+        )
+        assert user["id"] not in _member_ids(group["id"])
+
+    def test_sysadmin_can_add_a_user(self, app):
+        user = factories.User()
+        group = factories.Group()
+        admin = factories.SysadminWithToken()
+        url = url_for("api.action", logic_function="ogdch_add_users_to_groups", ver=3)
+        response = app.post(
+            url,
+            json={"user_id": user["id"], "group_id": group["id"]},
+            headers={"Authorization": admin["token"]},
+            status=200,
+        )
+        assert response.json["success"] is True
+        assert user["id"] in _member_ids(group["id"])
+
+    def test_new_user_is_still_added_to_groups(self):
+        group = factories.Group()
+        user = factories.User()
+        assert user["id"] in _member_ids(group["id"])

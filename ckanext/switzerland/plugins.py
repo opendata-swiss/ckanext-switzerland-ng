@@ -254,7 +254,9 @@ class OgdchGroupPlugin(plugins.SingletonPlugin):
         :param grp_dict:
         :return:
         """
-        ogdch_logic.ogdch_add_users_to_groups(None, {})
+        # Internal maintenance: every user is a member of every category.
+        # The public action requires a sysadmin and is not used here.
+        ogdch_logic._add_users_to_groups({})
 
 
 class OgdchOrganizationPlugin(HierarchyDisplay):

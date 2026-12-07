@@ -296,8 +296,24 @@ def ogdch_autosuggest(context, data_dict):
 
 
 def ogdch_xml_upload(context, data_dict):
+    """Create or update datasets from uploaded DCAT XML/RDF.
+
+    ``context`` is the caller. Creating a dataset requires
+    ``package_create`` on ``organization``. Updating a dataset that already
+    exists (matched by ``dct:identifier``) requires ``package_update`` on
+    that dataset, checked as the same user.
+    """
+    if context is None:
+        context = {}
     data = data_dict.get("data")
     org_id = data_dict.get("organization")
+    if not org_id:
+        raise ValidationError({"organization": ["Missing value"]})
+
+    # Reject the upload before the file is stored. package_create also
+    # refuses anonymous users unless anon_create_dataset is enabled, and
+    # then still requires create_dataset on this organization.
+    check_access("package_create", context, {"owner_org": org_id})
 
     # Don't use uploader.get_uploader(), as this will return the S3Uploader.
     # We want to process the file locally and then delete it.
@@ -326,7 +342,7 @@ def ogdch_xml_upload(context, data_dict):
         profile.parse_dataset(dataset_dict, dataset_ref)
         dataset_dict["owner_org"] = org_id
 
-        _create_or_update_dataset(dataset_dict)
+        _create_or_update_dataset(dataset_dict, context)
 
     # Clean up the file as we have no further use for it.
     os.remove(full_file_path)
@@ -428,10 +444,11 @@ def ogdch_harvest_monitor(context, data_dict):
     return result
 
 
-def _create_or_update_dataset(dataset):
-    context = {}
-    user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
-    context.update({"user": user["name"]})
+def _create_or_update_dataset(dataset, context):
+    # Keep the caller's identity for package_create / package_update.
+    # Writing as the site user made every import a sysadmin edit and hid it
+    # from the activity stream.
+    context = dict(context or {})
 
     harvester = SwissDCATRDFHarvester()
     name = harvester._gen_new_name(dataset.get("title", ""))
@@ -444,9 +461,11 @@ def _create_or_update_dataset(dataset):
     }
 
     try:
-        existing_dataset = tk.get_action("ogdch_dataset_by_identifier")(
-            context, data_dict
-        )
+        # ogdch_dataset_by_identifier replaces context["user"] with the site
+        # user so private datasets can be found. A fresh context keeps that
+        # lookup from also replacing the caller's auth_user_obj, which would
+        # make package_update run as the site sysadmin.
+        existing_dataset = tk.get_action("ogdch_dataset_by_identifier")({}, data_dict)
         context["schema"] = package_plugin.update_package_schema()
 
         # Don't change the dataset name even if the title has changed
@@ -491,22 +510,45 @@ def _create_or_update_dataset(dataset):
             f"Created dataset {dataset['name']}. The dataset visibility is private."
         )
 
+    except NotAuthorized:
+        h.flash_error("Not authorized to create or update a dataset from this import.")
+
     except Exception as e:
         h.flash_error(f"Error importing dataset {dataset.get('name', '')}: {e}")
 
 
-@side_effect_free
-def ogdch_add_users_to_groups(context, data_dict={}):
-    """
+def ogdch_add_users_to_groups(context, data_dict=None):
+    """Add users to groups (categories).
+
     If user_id and group_id is given, that user will be added to that group.
     If only user_id is given, they will be added to each group.
     If only group_id is given, all non-sysadmin users
-    will be added as members to that group
+    will be added as members to that group.
+
+    Sysadmins only. The membership writes run as the site user after that
+    check. Registration and group edits call ``_add_users_to_groups``
+    directly; they are not anonymous API calls.
     :param user_id: (optional, default: ``None``)
     :param group_id: (optional, default: ``None``)
     :return:
     """
-    user = tk.get_action("get_site_user")({"ignore_auth": True}, ())
+    if data_dict is None:
+        data_dict = {}
+    try:
+        check_access("sysadmin", context, data_dict)
+    except NotAuthorized:
+        raise NotAuthorized("Unauthorized to add users to groups.")
+
+    return _add_users_to_groups(data_dict)
+
+
+def _add_users_to_groups(data_dict):
+    """Add users to groups as the site user.
+
+    Not an action. Callers are user registration, group edit, and
+    ``ogdch_add_users_to_groups`` after its sysadmin check.
+    """
+    user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
     context = {"user": user["name"]}
 
     group_id = data_dict.get("group_id")
@@ -558,7 +600,9 @@ def ogdch_user_create(context, data_dict):
     """overwrites the core user creation to send an email
     to new users"""
     user = core_user_create(context, data_dict)
-    tk.get_action("ogdch_add_users_to_groups")(context, {"user_id": user["id"]})
+    # Category membership is part of creating an account, including
+    # self-registration. The public action stays limited to sysadmins.
+    _add_users_to_groups({"user_id": user["id"]})
     send_email_on_registration = tk.asbool(
         config.get("ckanext.switzerland.send_email_on_user_registration", True)
     )

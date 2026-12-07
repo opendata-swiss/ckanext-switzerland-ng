@@ -26,14 +26,42 @@ org = Blueprint(
 
 
 def xml_upload(name):
-    org = get_action("organization_show")({}, {"id": name})
+    """Import datasets from XML for an organization.
+
+    Editors of the organization may create datasets there. The action then
+    updates an existing dataset only when this same user may edit it.
+    """
+    context: Context = {"user": current_user.name}
+
+    try:
+        organization = get_action("organization_show")(
+            {"user": context["user"]}, {"id": name}
+        )
+    except NotFound:
+        base.abort(404, _("Organization not found"))
+    except NotAuthorized:
+        base.abort(403, _("Not authorized to create datasets in this organization"))
+
+    try:
+        check_access(
+            "package_create",
+            context,
+            {"owner_org": organization["id"]},
+        )
+    except NotAuthorized:
+        base.abort(403, _("Not authorized to create datasets in this organization"))
 
     if request.files.get("file_upload") != "":
         data_dict = {
             "data": dict(request.files),
-            "organization": org["id"],
+            "organization": organization["id"],
         }
-        get_action("ogdch_xml_upload")({}, data_dict)
+        try:
+            # Pass the caller through. An empty context is filled with the
+            # site user inside the action and skips these permission checks.
+            get_action("ogdch_xml_upload")({"user": context["user"]}, data_dict)
+        except NotAuthorized:
+            base.abort(403, _("Not authorized to create datasets in this organization"))
     else:
         h.flash_error("Error uploading file: no data received.")
 

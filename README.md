@@ -83,16 +83,31 @@ to any group. For that they need to be a member of the group.
 
 Users with the role `admin` are automatically added as `admin` to each group.
 
+The action is limited to sysadmins. POST a JSON body with an API token.
+GET requests are rejected.
+
 ```bash
 # add a specific user who is not an admin as member to a specific group:
-$ curl {ckan_url}/api/3/action/ogdch_add_users_to_groups?user_id=greta.mayer&user_id=administration
+$ curl -X POST {ckan_url}/api/3/action/ogdch_add_users_to_groups \
+    -H "Authorization: <sysadmin-api-token>" \
+    -H "Content-Type: application/json" \
+    -d '{"user_id": "greta.mayer", "group_id": "administration"}'
 
 # add all users that are not admins as members to a specific group:
-$ curl {ckan_url}/api/3/action/ogdch_add_users_to_groups?group_id=administration
+$ curl -X POST {ckan_url}/api/3/action/ogdch_add_users_to_groups \
+    -H "Authorization: <sysadmin-api-token>" \
+    -H "Content-Type: application/json" \
+    -d '{"group_id": "administration"}'
 
 # add a specific user who is not an admin as member to all available groups:
-$ curl {ckan_url}/api/3/action/ogdch_add_users_to_groups?user_id=greta.mayer
+$ curl -X POST {ckan_url}/api/3/action/ogdch_add_users_to_groups \
+    -H "Authorization: <sysadmin-api-token>" \
+    -H "Content-Type: application/json" \
+    -d '{"user_id": "greta.mayer"}'
 
-# add all users that are not admins as members to all specific groups:
-$ curl {ckan_url}/api/3/action/ogdch_add_users_to_groups
+# add all users that are not admins as members to all groups:
+$ curl -X POST {ckan_url}/api/3/action/ogdch_add_users_to_groups \
+    -H "Authorization: <sysadmin-api-token>" \
+    -H "Content-Type: application/json" \
+    -d '{}'
 ```
