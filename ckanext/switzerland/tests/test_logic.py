@@ -1,13 +1,19 @@
+import io
+import json
 import logging
+import re
+from copy import deepcopy
+from pathlib import Path
 
 import ckan.plugins.toolkit as tk
 import ckan.tests.factories as factories
+import ckanext.dcatapchharvest as dcatapchharvest
 import pytest
 from ckan.lib.helpers import url_for
 from ckan.logic import NotAuthorized, NotFound, ValidationError
 
 from ckanext.switzerland.logic import _create_or_update_dataset
-from ckanext.switzerland.tests.conftest import get_context
+from ckanext.switzerland.tests.conftest import dataset_dict, get_context
 
 log = logging.getLogger(__name__)
 
@@ -516,3 +522,188 @@ class TestAddUsersToGroupsAuth(object):
         group = factories.Group()
         user = factories.User()
         assert user["id"] in _member_ids(group["id"])
+
+
+YEARBOOK_FIXTURE = (
+    Path(dcatapchharvest.__file__).parent / "tests" / "fixtures" / "1901.xml"
+)
+YEARBOOK_ORG = "bundesamt-fur-statistik-bfs"
+THEME_GROUP = "gove"
+
+
+def _organization(name):
+    return tk.get_action("organization_create")(
+        get_context(),
+        {
+            "name": name,
+            "title": {"de": name, "fr": name, "it": name, "en": name},
+            "political_level": "confederation",
+        },
+    )
+
+
+def _theme_group():
+    return tk.get_action("group_create")(
+        get_context(),
+        {
+            "name": THEME_GROUP,
+            "title": {
+                "de": "Verwaltung",
+                "fr": "Administration",
+                "it": "Amministrazione",
+                "en": "Government",
+            },
+        },
+    )
+
+
+def _editor(org):
+    # Create the user after the theme group so registration adds them to it.
+    editor = factories.User()
+    tk.get_action("organization_member_create")(
+        {"ignore_auth": True},
+        {"id": org["id"], "username": editor["name"], "role": "editor"},
+    )
+    return editor
+
+
+def _dataset(org_name, identifier, name, title_en):
+    data = deepcopy(dataset_dict)
+    data.update(
+        {
+            "owner_org": org_name,
+            "identifier": identifier,
+            "name": name,
+            "title": {
+                "de": "Vorher",
+                "fr": "Avant",
+                "en": title_en,
+                "it": "Prima",
+            },
+        }
+    )
+    return tk.get_action("package_create")(get_context(), data)
+
+
+def _yearbook_xml(identifier, title_de):
+    org_name = identifier.split("@", 1)[1]
+    xml = YEARBOOK_FIXTURE.read_text()
+    xml = xml.replace(f"@{YEARBOOK_ORG}", f"@{org_name}")
+    xml = xml.replace("Statistisches Jahrbuch der Schweiz 1901", title_de)
+    return xml.encode()
+
+
+def _other_org_xml(identifier, title_en):
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns:dcat="http://www.w3.org/ns/dcat#"
+         xmlns:dct="http://purl.org/dc/terms/">
+  <dcat:Dataset>
+    <dct:identifier>{identifier}</dct:identifier>
+    <dct:title xml:lang="en">{title_en}</dct:title>
+    <dct:description xml:lang="en">Imported description</dct:description>
+  </dcat:Dataset>
+</rdf:RDF>
+""".encode()
+
+
+def _show(package_id):
+    return tk.get_action("package_show")({"ignore_auth": True}, {"id": package_id})
+
+
+def _localized(value, lang):
+    if isinstance(value, str):
+        value = json.loads(value) if value.startswith("{") else {"en": value}
+    return value[lang]
+
+
+def _csrf_token(client):
+    page = client.get(url_for("organization.index"))
+    match = re.search(r'<meta name="_csrf_token" content="([^"]+)"', page.body)
+    assert match, "public organization page did not include a CSRF token"
+    return match.group(1)
+
+
+@pytest.mark.ckan_config("ckan.upload.dataset_xml.mimetypes", "*")
+@pytest.mark.ckan_config("ckan.upload.dataset_xml.types", "*")
+@pytest.mark.usefixtures("with_plugins", "clean_db", "clean_index")
+class TestEditorXmlImport(object):
+    def test_editor_form_updates_their_dataset(self, app, org):
+        """An organisation editor imports DCAT XML through the upload form.
+
+        The matched dataset in that organisation is updated, including the
+        theme group from the file, and the activity is recorded as the editor.
+        """
+        _theme_group()
+        editor = _editor(org)
+        identifier = "346266@test-org"
+        dataset = _dataset(org["name"], identifier, "yearbook-1901", "Original title")
+        xml = _yearbook_xml(identifier, "Aktualisiertes Jahrbuch")
+
+        client = app.test_client()
+        response = client.post(
+            url_for("ogdch_organization.xml_upload", name=org["name"]),
+            data={
+                "_csrf_token": _csrf_token(client),
+                "file_upload": (io.BytesIO(xml), "yearbook.xml"),
+            },
+            extra_environ={"REMOTE_USER": editor["name"]},
+            follow_redirects=False,
+        )
+
+        assert response.status_code == 302
+        updated = _show(dataset["id"])
+        assert _localized(updated["title"], "de") == "Aktualisiertes Jahrbuch"
+        assert updated["name"] == "yearbook-1901"
+        assert THEME_GROUP in [group["name"] for group in updated["groups"]]
+
+        activities = tk.get_action("package_activity_list")(
+            {"ignore_auth": True}, {"id": dataset["id"]}
+        )
+        changes = [
+            activity
+            for activity in activities
+            if activity["activity_type"] == "changed package"
+        ]
+        assert changes[0]["user_id"] == editor["id"]
+
+    def test_editor_form_does_not_change_another_organizations_dataset(
+        self, app, org, monkeypatch
+    ):
+        _theme_group()
+        editor = _editor(org)
+        other = _organization("other-org")
+        identifier = "shared@other-org"
+        dataset = _dataset(other["name"], identifier, "other-dataset", "Original title")
+        before_count = tk.get_action("package_search")(
+            {"ignore_auth": True}, {"include_private": True, "rows": 0}
+        )["count"]
+        messages = []
+        monkeypatch.setattr(
+            "ckanext.switzerland.logic.h.flash_error",
+            lambda message: messages.append(message),
+        )
+
+        client = app.test_client()
+        response = client.post(
+            url_for("ogdch_organization.xml_upload", name=org["name"]),
+            data={
+                "_csrf_token": _csrf_token(client),
+                "file_upload": (
+                    io.BytesIO(_other_org_xml(identifier, "Stolen title")),
+                    "other.xml",
+                ),
+            },
+            extra_environ={"REMOTE_USER": editor["name"]},
+            follow_redirects=False,
+        )
+
+        assert response.status_code == 302
+        assert messages == [
+            "Not authorized to create or update a dataset from this import."
+        ]
+        assert _localized(_show(dataset["id"])["title"], "en") == "Original title"
+        after_count = tk.get_action("package_search")(
+            {"ignore_auth": True}, {"include_private": True, "rows": 0}
+        )["count"]
+        assert after_count == before_count
