@@ -1,5 +1,12 @@
+import io
+import re
+from copy import deepcopy
+
+import ckan.plugins.toolkit as tk
 import pytest
 from ckan.lib.helpers import url_for
+
+from ckanext.switzerland.tests.conftest import dataset_dict, get_context
 
 
 @pytest.mark.ckan_config(
@@ -24,6 +31,20 @@ class TestBlueprints(object):
         assert url == "/perma/non-existent-id@unknown"
 
         # expect a 404 response
+        app.get(url, status=404)
+
+    def test_private_dataset_redirect_not_found(self, app, org):
+        data = deepcopy(dataset_dict)
+        data.update(
+            {
+                "owner_org": org["name"],
+                "name": "draft-unpublished-perma",
+                "identifier": "draft-unpublished-perma@test-org",
+                "private": True,
+            }
+        )
+        dataset = tk.get_action("package_create")(get_context(), data)
+        url = url_for("perma.read", id=dataset["identifier"])
         app.get(url, status=404)
 
     def test_org_list_links(self, app, org):
@@ -63,3 +84,39 @@ class TestBlueprints(object):
         response = app.get(url, status=200)
 
         assert "/fr/organization/test-org" in response
+
+    def _csrf_token(self, client):
+        page = client.get(url_for("organization.index"))
+        match = re.search(
+            r'<meta name="_csrf_token" content="([^"]+)"',
+            page.body,
+        )
+        assert match, "public organization page did not include a CSRF token"
+        return match.group(1)
+
+    def test_anonymous_xml_upload_forbidden(self, app, org, dataset):
+        before = tk.get_action("package_show")(
+            {"ignore_auth": True}, {"id": dataset["id"]}
+        )
+        client = app.test_client()
+        token = self._csrf_token(client)
+        url = url_for("ogdch_organization.xml_upload", name=org["name"])
+        client.post(
+            url,
+            data={
+                "_csrf_token": token,
+                "file_upload": (io.BytesIO(b"<rdf/>"), "x.rdf"),
+            },
+            status=403,
+        )
+        after = tk.get_action("package_show")(
+            {"ignore_auth": True}, {"id": dataset["id"]}
+        )
+        assert before["title"] == after["title"]
+        assert before["resources"] == after["resources"]
+
+    def test_unknown_organization_xml_upload_not_found(self, app):
+        client = app.test_client()
+        token = self._csrf_token(client)
+        url = url_for("ogdch_organization.xml_upload", name="missing-org")
+        client.post(url, data={"_csrf_token": token}, status=404)

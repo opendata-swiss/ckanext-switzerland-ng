@@ -97,9 +97,12 @@ def ogdch_counts(context, data_dict):
 def ogdch_package_show(context, data_dict):
     """Custom package_show logic that returns a dataset together
     with related datasets, showcases, terms of use and SWITCH Connectome url.
+
+    Uses the caller's identity. Private drafts are not readable anonymously.
     """
-    user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
-    context.update({"user": user["name"], "for_view": True})
+    check_access("ogdch_package_show", context, data_dict)
+    context = dict(context or {})
+    context["for_view"] = True
     id = get_or_bust(data_dict, "id")
 
     result = tk.get_action("package_show")(context, {"id": id})
@@ -204,10 +207,9 @@ def ogdch_dataset_terms_of_use(context, data_dict):
     Important : The property dct:license is now required
     for the terms of use instead of dct:rights
     """
-    user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
-    req_context = {"user": user["name"]}
     pkg_id = get_or_bust(data_dict, "id")
-    pkg = tk.get_action("package_show")(req_context, {"id": pkg_id})
+    # Same visibility as package_show: no site-user escalation.
+    pkg = tk.get_action("package_show")(context, {"id": pkg_id})
 
     return {
         "dataset_license": get_dataset_terms_of_use(pkg),
@@ -216,15 +218,31 @@ def ogdch_dataset_terms_of_use(context, data_dict):
 
 @side_effect_free
 def ogdch_dataset_by_identifier(context, data_dict):
-    user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
-    context.update({"user": user["name"]})
+    """Return the first package that matches ``identifier``.
+
+    Uses the caller's identity. ``include_private`` / ``include_drafts`` are
+    honoured only to the extent ``package_search`` allows for that user, so
+    anonymous callers cannot list unpublished drafts.
+    """
+    check_access("ogdch_dataset_by_identifier", context, data_dict)
+    data_dict = dict(data_dict or {})
     identifier = data_dict.pop("identifier", None)
 
     if not identifier:
         raise ValidationError({"identifier": ["Missing value"]})
 
-    data_dict["fq"] = f'identifier:"{identifier}"'
-    result = tk.get_action("package_search")(context, data_dict)
+    # Only pass search flags the caller is allowed to use. Do not forward an
+    # arbitrary fq that could combine with the identifier filter.
+    search_dict = {
+        "fq": f'identifier:"{identifier}"',
+        "rows": 1,
+    }
+    if "include_private" in data_dict:
+        search_dict["include_private"] = data_dict["include_private"]
+    if "include_drafts" in data_dict:
+        search_dict["include_drafts"] = data_dict["include_drafts"]
+
+    result = tk.get_action("package_search")(context, search_dict)
 
     try:
         return result["results"][0]
@@ -233,6 +251,8 @@ def ogdch_dataset_by_identifier(context, data_dict):
 
 
 def ogdch_dataset_by_permalink(context, data_dict):
+    check_access("ogdch_dataset_by_permalink", context, data_dict)
+    data_dict = dict(data_dict or {})
     permalink = data_dict.pop("permalink", None)
     parts = permalink.split("/perma/")
     if len(parts) == 2:
@@ -296,8 +316,24 @@ def ogdch_autosuggest(context, data_dict):
 
 
 def ogdch_xml_upload(context, data_dict):
+    """Create or update datasets from uploaded DCAT XML/RDF.
+
+    ``context`` is the caller. Creating a dataset requires
+    ``package_create`` on ``organization``. Updating a dataset that already
+    exists (matched by ``dct:identifier``) requires ``package_update`` on
+    that dataset, checked as the same user.
+    """
+    if context is None:
+        context = {}
     data = data_dict.get("data")
     org_id = data_dict.get("organization")
+    if not org_id:
+        raise ValidationError({"organization": ["Missing value"]})
+
+    # Reject the upload before the file is stored. package_create also
+    # refuses anonymous users unless anon_create_dataset is enabled, and
+    # then still requires create_dataset on this organization.
+    check_access("package_create", context, {"owner_org": org_id})
 
     # Don't use uploader.get_uploader(), as this will return the S3Uploader.
     # We want to process the file locally and then delete it.
@@ -326,7 +362,7 @@ def ogdch_xml_upload(context, data_dict):
         profile.parse_dataset(dataset_dict, dataset_ref)
         dataset_dict["owner_org"] = org_id
 
-        _create_or_update_dataset(dataset_dict)
+        _create_or_update_dataset(dataset_dict, context)
 
     # Clean up the file as we have no further use for it.
     os.remove(full_file_path)
@@ -338,14 +374,21 @@ def ogdch_showcase_search(context, data_dict):
     Custom package_search logic restricted to showcases, with 'for_view'=True
     so that the ckanext-showcase before_view method is called. This includes
     the number of datasets in each showcase in the output.
-    """
-    user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
-    context.update({"user": user["name"], "for_view": True})
 
-    if data_dict.get("fq"):
-        data_dict["fq"] += " dataset_type:showcase"
+    Uses the caller's identity. Private showcases are not listed anonymously.
+    The showcase type filter is AND-ed so a caller's fq cannot OR-widen the
+    search to every dataset.
+    """
+    check_access("ogdch_showcase_search", context, data_dict)
+    context = dict(context or {})
+    context["for_view"] = True
+    data_dict = dict(data_dict or {})
+
+    fq = data_dict.get("fq") or ""
+    if fq:
+        data_dict["fq"] = f"({fq}) AND dataset_type:showcase"
     else:
-        data_dict.update({"fq": "dataset_type:showcase"})
+        data_dict["fq"] = "dataset_type:showcase"
 
     result = tk.get_action("package_search")(context, data_dict)
     if result:
@@ -428,10 +471,30 @@ def ogdch_harvest_monitor(context, data_dict):
     return result
 
 
-def _create_or_update_dataset(dataset):
-    context = {}
-    user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
-    context.update({"user": user["name"]})
+def _report_import_error(dataset, error):
+    """Flash an import failure and let the caller continue with the next dataset.
+
+    NotAuthorized stays generic so a match in another organization does not
+    reveal that dataset. Other failures, including a missing theme group,
+    keep the underlying message.
+    """
+    if isinstance(error, NotAuthorized):
+        h.flash_error("Not authorized to create or update a dataset from this import.")
+        return
+    if isinstance(error, ValidationError):
+        h.flash_error(
+            f"Error importing dataset {dataset.get('name', '')}: "
+            f"{error.error_summary!r}"
+        )
+        return
+    h.flash_error(f"Error importing dataset {dataset.get('name', '')}: {error}")
+
+
+def _create_or_update_dataset(dataset, context):
+    # Keep the caller's identity for package_create / package_update.
+    # Writing as the site user made every import a sysadmin edit and hid it
+    # from the activity stream.
+    context = dict(context or {})
 
     harvester = SwissDCATRDFHarvester()
     name = harvester._gen_new_name(dataset.get("title", ""))
@@ -444,29 +507,46 @@ def _create_or_update_dataset(dataset):
     }
 
     try:
+        # Search as the caller with include_private so editors still match
+        # their own unpublished drafts. The public action no longer escalates
+        # to the site user. Only NotFound from this lookup means create.
+        # package_update can also raise NotFound, for example when a theme
+        # does not match a group, and that must not start a second dataset.
         existing_dataset = tk.get_action("ogdch_dataset_by_identifier")(
-            context, data_dict
+            dict(context), data_dict
         )
-        context["schema"] = package_plugin.update_package_schema()
+    except NotFound:
+        existing_dataset = None
+    except Exception as error:
+        _report_import_error(dataset, error)
+        return
 
-        # Don't change the dataset name even if the title has changed
-        dataset["name"] = existing_dataset["name"]
-        dataset["id"] = existing_dataset["id"]
-        # Don't make a dataset public if it wasn't already
-        is_private = existing_dataset["private"]
-        dataset["private"] = is_private
+    if existing_dataset:
+        try:
+            context["schema"] = package_plugin.update_package_schema()
 
-        map_existing_resources_to_new_dataset(dataset, existing_dataset)
+            # Don't change the dataset name even if the title has changed
+            dataset["name"] = existing_dataset["name"]
+            dataset["id"] = existing_dataset["id"]
+            # Don't make a dataset public if it wasn't already
+            is_private = existing_dataset["private"]
+            dataset["private"] = is_private
 
-        tk.get_action("package_update")(context, dataset)
+            map_existing_resources_to_new_dataset(dataset, existing_dataset)
+
+            tk.get_action("package_update")(context, dataset)
+        except Exception as error:
+            _report_import_error(dataset, error)
+            return
 
         success_message = f"Updated dataset {dataset['name']}."
         if is_private:
             success_message += " The dataset visibility is private."
 
         h.flash_success(success_message)
+        return
 
-    except NotFound:
+    try:
         package_schema = package_plugin.create_package_schema()
         context["schema"] = package_schema
 
@@ -477,36 +557,48 @@ def _create_or_update_dataset(dataset):
         # Create datasets as private initially
         dataset["private"] = True
 
-        try:
-            tk.get_action("package_create")(context, dataset)
-        except ValidationError as e:
-            h.flash_error(
-                f"Error importing dataset {dataset.get('name', '')}: "
-                f"{e.error_summary!r}"
-            )
+        tk.get_action("package_create")(context, dataset)
+    except Exception as error:
+        _report_import_error(dataset, error)
+        return
 
-            return
-
-        h.flash_success(
-            f"Created dataset {dataset['name']}. The dataset visibility is private."
-        )
-
-    except Exception as e:
-        h.flash_error(f"Error importing dataset {dataset.get('name', '')}: {e}")
+    h.flash_success(
+        f"Created dataset {dataset['name']}. The dataset visibility is private."
+    )
 
 
-@side_effect_free
-def ogdch_add_users_to_groups(context, data_dict={}):
-    """
+def ogdch_add_users_to_groups(context, data_dict=None):
+    """Add users to groups (categories).
+
     If user_id and group_id is given, that user will be added to that group.
     If only user_id is given, they will be added to each group.
     If only group_id is given, all non-sysadmin users
-    will be added as members to that group
+    will be added as members to that group.
+
+    Sysadmins only. The membership writes run as the site user after that
+    check. Registration and group edits call ``_add_users_to_groups``
+    directly; they are not anonymous API calls.
     :param user_id: (optional, default: ``None``)
     :param group_id: (optional, default: ``None``)
     :return:
     """
-    user = tk.get_action("get_site_user")({"ignore_auth": True}, ())
+    if data_dict is None:
+        data_dict = {}
+    try:
+        check_access("sysadmin", context, data_dict)
+    except NotAuthorized:
+        raise NotAuthorized("Unauthorized to add users to groups.")
+
+    return _add_users_to_groups(data_dict)
+
+
+def _add_users_to_groups(data_dict):
+    """Add users to groups as the site user.
+
+    Not an action. Callers are user registration, group edit, and
+    ``ogdch_add_users_to_groups`` after its sysadmin check.
+    """
+    user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
     context = {"user": user["name"]}
 
     group_id = data_dict.get("group_id")
@@ -558,7 +650,9 @@ def ogdch_user_create(context, data_dict):
     """overwrites the core user creation to send an email
     to new users"""
     user = core_user_create(context, data_dict)
-    tk.get_action("ogdch_add_users_to_groups")(context, {"user_id": user["id"]})
+    # Category membership is part of creating an account, including
+    # self-registration. The public action stays limited to sysadmins.
+    _add_users_to_groups({"user_id": user["id"]})
     send_email_on_registration = tk.asbool(
         config.get("ckanext.switzerland.send_email_on_user_registration", True)
     )

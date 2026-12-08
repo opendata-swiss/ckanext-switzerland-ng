@@ -263,8 +263,16 @@ def ogdch_unique_identifier(field, schema):
             raise df.Invalid(_("The selected organization was not found."))
 
         try:
+            # Uniqueness must see private drafts. The public action no longer
+            # escalates to the site user, so trusted server-side checks do.
+            site_user = tk.get_action("get_site_user")({"ignore_auth": True}, {})
             dataset_for_identifier = tk.get_action("ogdch_dataset_by_identifier")(
-                {}, {"identifier": identifier}
+                {"user": site_user["name"]},
+                {
+                    "identifier": identifier,
+                    "include_private": True,
+                    "include_drafts": True,
+                },
             )
             if dataset_id != dataset_for_identifier["id"]:
                 raise df.Invalid(_("Identifier is already in use, it must be unique."))
