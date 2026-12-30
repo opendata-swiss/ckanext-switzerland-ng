@@ -1,6 +1,6 @@
 import ckan.plugins.toolkit as tk
 from ckan.logic.auth import get as auth_get
-from ckan.types import Context, DataDict, AuthResult
+from ckan.types import AuthResult, Context, DataDict
 
 """Auth functions for ogdch_* read actions.
 
@@ -37,4 +37,4 @@ def ogdch_dataset_by_permalink(context, data_dict):
 
 def user_list(context: Context, data_dict: DataDict) -> AuthResult:
     # Only sysadmins should be allowed to see the user_list.
-    return {'success': False}
+    return {"success": False}
