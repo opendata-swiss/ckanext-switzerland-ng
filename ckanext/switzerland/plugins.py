@@ -50,6 +50,7 @@ class OgdchPlugin(plugins.SingletonPlugin, DefaultTranslation):
     plugins.implements(plugins.IConfigurer)
     plugins.implements(plugins.IValidators)
     plugins.implements(plugins.IFacets)
+    plugins.implements(plugins.IAuthFunctions)
     plugins.implements(plugins.IActions)
     plugins.implements(plugins.IAuthFunctions)
     plugins.implements(plugins.ITemplateHelpers)
@@ -137,6 +138,13 @@ class OgdchPlugin(plugins.SingletonPlugin, DefaultTranslation):
         facets_dict["res_license"] = plugins.toolkit._("Terms of use")
         facets_dict["res_format"] = plugins.toolkit._("Formats")
         return facets_dict
+
+    # IAuthFunctions
+
+    def get_auth_functions(self):
+        return {
+            "user_list": ogdch_auth.user_list,
+        }
 
     # IActions
 
