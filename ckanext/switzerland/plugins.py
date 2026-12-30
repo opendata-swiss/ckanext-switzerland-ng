@@ -50,7 +50,6 @@ class OgdchPlugin(plugins.SingletonPlugin, DefaultTranslation):
     plugins.implements(plugins.IConfigurer)
     plugins.implements(plugins.IValidators)
     plugins.implements(plugins.IFacets)
-    plugins.implements(plugins.IAuthFunctions)
     plugins.implements(plugins.IActions)
     plugins.implements(plugins.IAuthFunctions)
     plugins.implements(plugins.ITemplateHelpers)
@@ -139,13 +138,6 @@ class OgdchPlugin(plugins.SingletonPlugin, DefaultTranslation):
         facets_dict["res_format"] = plugins.toolkit._("Formats")
         return facets_dict
 
-    # IAuthFunctions
-
-    def get_auth_functions(self):
-        return {
-            "user_list": ogdch_auth.user_list,
-        }
-
     # IActions
 
     def get_actions(self):
@@ -180,6 +172,7 @@ class OgdchPlugin(plugins.SingletonPlugin, DefaultTranslation):
             "ogdch_showcase_search": ogdch_auth.ogdch_showcase_search,
             "ogdch_dataset_by_identifier": ogdch_auth.ogdch_dataset_by_identifier,
             "ogdch_dataset_by_permalink": ogdch_auth.ogdch_dataset_by_permalink,
+            "user_list": ogdch_auth.user_list,
         }
 
     # ITemplateHelpers
