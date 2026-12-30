@@ -172,6 +172,7 @@ class OgdchPlugin(plugins.SingletonPlugin, DefaultTranslation):
             "ogdch_showcase_search": ogdch_auth.ogdch_showcase_search,
             "ogdch_dataset_by_identifier": ogdch_auth.ogdch_dataset_by_identifier,
             "ogdch_dataset_by_permalink": ogdch_auth.ogdch_dataset_by_permalink,
+            "user_list": ogdch_auth.user_list,
         }
 
     # ITemplateHelpers
